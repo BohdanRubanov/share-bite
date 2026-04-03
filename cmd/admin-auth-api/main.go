@@ -1,0 +1,117 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+	apperror "github.com/ua-academy-projects/share-bite/internal/guest/error"
+	"github.com/ua-academy-projects/share-bite/internal/guest/error/code"
+	"go.uber.org/zap"
+
+	"github.com/ua-academy-projects/share-bite/internal/config"
+	"github.com/ua-academy-projects/share-bite/pkg/closer"
+	"github.com/ua-academy-projects/share-bite/pkg/database/pg"
+	"github.com/ua-academy-projects/share-bite/pkg/logger"
+
+	"github.com/ua-academy-projects/share-bite/pkg/jwt"
+
+	authhttp "github.com/ua-academy-projects/share-bite/internal/admin-auth/handler/auth"
+	userrepo "github.com/ua-academy-projects/share-bite/internal/admin-auth/repository/user"
+	"github.com/ua-academy-projects/share-bite/internal/admin-auth/routers"
+	authsvc "github.com/ua-academy-projects/share-bite/internal/admin-auth/service/auth"
+)
+
+func main() {
+	ctx := context.Background()
+
+	if err := config.Load(".env"); err != nil {
+		logger.Fatal(ctx, "load config:", err)
+	}
+
+	router := gin.New()
+	router.Use(gin.Recovery())
+	router.Use(ErrorMiddleware())
+
+	cfg := config.Config()
+
+	if cfg.App.IsProd() {
+		logger.SetLevel(zap.InfoLevel)
+		gin.SetMode(gin.ReleaseMode)
+	} else {
+		logger.SetLevel(zap.DebugLevel)
+	}
+	closer.SetShutdownTimeout(cfg.App.GracefulShutdownTimeout())
+
+	client, err := pg.NewClient(ctx, cfg.Postgres.Dsn())
+	if err != nil {
+		logger.Fatal(ctx, "new database client: ", err)
+	}
+	if err := client.DB().Ping(ctx); err != nil {
+		logger.Fatal(ctx, "ping database: ", err)
+	}
+	closer.Add(func(ctx context.Context) error {
+		client.Close()
+		return nil
+	})
+
+	tokenManager := jwt.NewTokenManager(
+		cfg.JwtToken.AccessTokenSecretKey(),
+		cfg.JwtToken.RefreshTokenSecretKey(),
+		cfg.JwtToken.AccessTokenTTL(),
+		cfg.JwtToken.RefreshTokenTTL(),
+	)
+
+	userRepo := userrepo.New(client)
+
+	authSvc := authsvc.New(userRepo, tokenManager)
+
+	authHandler := authhttp.NewHandler(authSvc)
+
+	routers.SetupRouter(router.Group("/"), authHandler)
+
+	go func() {
+		addr := cfg.AdminHttpServer.Address()
+		logger.Info(ctx, "auth http server is running on "+addr)
+
+		if err := router.Run(addr); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Fatal(ctx, "run http server: ", err)
+		}
+	}()
+
+	closer.Wait()
+}
+
+func ErrorMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Next()
+
+		err := c.Errors.Last()
+		if err == nil {
+			return
+		}
+
+		respCode := http.StatusInternalServerError
+		resp := map[string]any{
+			"message": "internal server error",
+		}
+
+		var appErr *apperror.Error
+		if errors.As(err, &appErr) {
+			switch appErr.Code {
+			case code.NotFound:
+				respCode = http.StatusNotFound
+
+			default:
+				respCode = http.StatusInternalServerError
+			}
+
+			resp = map[string]any{
+				"message": appErr.Error(),
+			}
+		}
+
+		c.JSON(respCode, resp)
+	}
+}
